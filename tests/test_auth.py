@@ -4,13 +4,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import stat
 import urllib.parse
 import urllib.request
 
 import pytest
 
-from fakes import FakeAuth, signed_in_store
+from fakes import FakeAuth, signed_in_store, assert_private_file
 from freehand.runtime import auth
 
 
@@ -60,7 +59,7 @@ def test_first_sign_in_registers_and_stores_credentials_privately(fake_auth, iso
     challenge = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode()).digest()).rstrip(b"=").decode()
     assert challenge == seen["code_challenge"]
 
-    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    assert_private_file(store.path)
     saved = json.loads(store.path.read_text())
     assert saved["active"] == "user-1" and saved["accounts"]["user-1"]["refresh_token"] == "refresh-1"
 

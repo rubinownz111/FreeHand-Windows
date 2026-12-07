@@ -73,6 +73,12 @@ The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Free
 already have uv, the same thing is `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
 `freehand update` upgrades the uv tool installation. To work on Freehand itself, see [Development](#development).
 
+### Windows CLI from this checkout
+
+Install Python 3.10+ and Git for Windows. In a Windows terminal, run `python -m pip install .` from this checkout,
+then run `freehand login` and `freehand`. Freehand finds Git for Windows' Bash for its commands. The Git Bash mintty
+window can run the interactive interface with `winpty freehand.exe` if it needs a Windows console bridge.
+
 ## Quick start
 
 ### Terminal

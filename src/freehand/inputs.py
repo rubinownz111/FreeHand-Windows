@@ -15,6 +15,8 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
 from freehand.runtime.agent import image_part, truncate_middle
+from freehand.runtime.procutil import (SIGKILL, SIGTERM, find_bash, kill_process_tree, release_job,
+                                       start_grouped_process)
 from freehand.session import GIT
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build",
@@ -90,7 +92,8 @@ class FileIndex:
         try:
             # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
             out = subprocess.run([*GIT, "ls-files", "-z", "-co", "--exclude-standard"],
-                                 cwd=self.root, capture_output=True, text=True, timeout=5)
+                                 cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=5)
             if out.returncode == 0:
                 return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
         except (OSError, subprocess.SubprocessError):
@@ -98,7 +101,7 @@ class FileIndex:
         found: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-            rel = os.path.relpath(dirpath, self.root)
+            rel = Path(dirpath).relative_to(self.root).as_posix()
             found += [p for p in (f if rel == "." else f"{rel}/{f}" for f in filenames) if not GENERATED.search(p)]
             if len(found) >= MAX_FILES:
                 break
@@ -208,6 +211,16 @@ def clipboard_image() -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
     sips); Linux with wl-paste on Wayland or xclip on X11."""
     try:
+        if sys.platform == "win32":
+            import base64
+            script = ("Add-Type -AssemblyName System.Windows.Forms; "
+                      "$image = [Windows.Forms.Clipboard]::GetImage(); "
+                      "if ($image) { $buffer = New-Object IO.MemoryStream; "
+                      "$image.Save($buffer, [Drawing.Imaging.ImageFormat]::Png); "
+                      "[Console]::Write([Convert]::ToBase64String($buffer.ToArray())) }")
+            out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                                 capture_output=True, timeout=5)
+            return base64.b64decode(out.stdout) if out.returncode == 0 and out.stdout else None
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as tmp:
                 for cls, name in (("PNGf", "clip.png"), ("TIFF", "clip.tiff")):
@@ -255,8 +268,8 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
-    proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+    proc = start_grouped_process([find_bash() or "bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL)
     if started:
         started(proc)
     chunks = output if output is not None else []
@@ -271,6 +284,8 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
+    finally:
+        release_job(proc)
     return proc.returncode, truncate_middle(b"".join(chunks).decode("utf-8", "replace"), max_chars, None)
 
 
@@ -282,13 +297,9 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 
 def stop_shell(proc: Any) -> None:
-    import signal
+    kill_process_tree(proc, SIGTERM)
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(2)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc, SIGKILL)
     proc.wait()

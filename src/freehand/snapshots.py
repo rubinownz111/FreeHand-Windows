@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime.filelock import file_lock
+from freehand.runtime.procutil import git_executable
+
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 # into every session cost seconds before the first model call and hundreds of megabytes per session), and what
@@ -31,7 +34,7 @@ MAX_FILE_BYTES = 1024 * 1024
 ALWAYS_LEFT_OUT = ["node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc", ".mypy_cache/", ".pytest_cache/",
                    ".ruff_cache/", ".tox/", ".DS_Store"]
 # The project's own .git/config is read by rev-parse here, and core.fsmonitor there would run a command it names.
-GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false")   # paths as they are: 说明.md, not "\350…"
+GIT = (git_executable(), "-c", "core.fsmonitor=false", "-c", "core.quotePath=false")   # paths as they are: 说明.md, not "\350…"
 IDENTITY = ["-c", "user.name=freehand", "-c", "user.email=freehand@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -86,13 +89,7 @@ class Snapshots:
                 finally:
                     self._held -= 1
                 return
-            self.git_dir.mkdir(parents=True, exist_ok=True)
-            with open(self.git_dir / "freehand.lock", "a+") as f:
-                try:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
-                    pass
+            with file_lock(self.git_dir / "freehand.lock"):
                 self._held = 1
                 try:
                     yield
@@ -105,7 +102,8 @@ class Snapshots:
             with self._locked():
                 out = subprocess.run(
                     [*GIT, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
-                    cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
+                    cwd=self.workdir, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                    errors="replace", timeout=TIMEOUT_S,
                     env=env)
         except FileNotFoundError:
             raise SnapshotError("git is not installed") from None
@@ -144,21 +142,22 @@ class Snapshots:
         """In a git repository: read the project's objects instead of storing a copy (never written to)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
-            out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, capture_output=True,
-                                 text=True, timeout=TIMEOUT_S, env=env)
+            out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, stdin=subprocess.DEVNULL,
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
         except (OSError, subprocess.SubprocessError):
             return
         common = out.stdout.strip() if out.returncode == 0 else ""
         objects = (self.workdir / common).resolve() / "objects" if common else None
         if objects and objects.is_dir() and objects.resolve() != (self.git_dir / "objects").resolve():
             (self.git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
-            (self.git_dir / "objects" / "info" / "alternates").write_text(str(objects) + "\n", encoding="utf-8")
+            (self.git_dir / "objects" / "info" / "alternates").write_bytes((objects.as_posix() + "\n").encode("utf-8"))
 
     def _has_commit(self, path: str) -> bool:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
             return subprocess.run([*GIT, "rev-parse", "--verify", "-q", "HEAD"], cwd=self.workdir / path,
-                                  capture_output=True, timeout=TIMEOUT_S, env=env).returncode == 0
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=TIMEOUT_S, env=env).returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -295,7 +294,8 @@ class Snapshots:
 
     def _blob(self, oid: str) -> bytes:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], capture_output=True,
+        out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], stdin=subprocess.DEVNULL,
+                             capture_output=True,
                              timeout=TIMEOUT_S, env=env)
         if out.returncode != 0:
             raise SnapshotError(out.stderr.decode("utf-8", "replace").strip()[:500])
@@ -318,7 +318,8 @@ class Snapshots:
                 (Path(tmp) / name).write_bytes(data)
                 names.append(str(Path(tmp) / name))
             try:
-                out = subprocess.run([*GIT, "merge-file", "-p", *names], capture_output=True, timeout=TIMEOUT_S)
+                out = subprocess.run([*GIT, "merge-file", "-p", *names], stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=TIMEOUT_S)
             except (OSError, subprocess.SubprocessError):
                 return None
         return out.stdout if out.returncode == 0 else None

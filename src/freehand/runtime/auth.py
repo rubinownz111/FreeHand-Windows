@@ -17,6 +17,9 @@ import importlib.util
 import json
 import os
 import secrets
+import subprocess
+import tempfile
+import re
 import threading
 import time
 import urllib.error
@@ -27,10 +30,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-try:
-    import fcntl
-except ImportError:  # Windows: refreshes are not serialized across processes
-    fcntl = None  # type: ignore[assignment]
+if __package__:
+    from .filelock import file_lock
+else:
+    from filelock import file_lock
 
 AGENT_NAME = "Freehand"
 DYNAMIC_CLIENT_ID = "dynamic_agent_client"
@@ -104,6 +107,33 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+def windows_owner_sid() -> str:
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    identity = subprocess.check_output([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"], timeout=5)
+    sid = re.search(rb"S-1-[0-9-]+", identity)
+    if not sid:
+        raise OSError("Could not determine the current Windows user for credential file permissions")
+    return sid[0].decode("ascii")
+
+
+def write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if os.name == "nt":
+                system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+                subprocess.run([str(system / "icacls.exe"), str(tmp), "/inheritance:r", "/grant:r",
+                                f"*{windows_owner_sid()}:(F)"], check=True, capture_output=True, timeout=5)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class Store:
     """auth.json: {"active": <subject>, "accounts": {<subject>: record}}, plus a stable per-install host ID."""
 
@@ -120,19 +150,8 @@ class Store:
         data.setdefault("accounts", {})
         return data
 
-    def _write_private(self, path: Path, text: str) -> None:
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-
     def save(self, data: dict[str, Any]) -> None:
-        self._write_private(self.path, json.dumps(data, indent=1) + "\n")
+        write_private(self.path, json.dumps(data, indent=1) + "\n")
 
     def host_id(self) -> str:
         """Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in."""
@@ -144,7 +163,7 @@ class Store:
         except FileNotFoundError:
             pass
         value = f"urn:uuid:{uuid.uuid4()}"
-        self._write_private(path, value + "\n")
+        write_private(path, value + "\n")
         return value
 
     def active(self) -> dict[str, Any] | None:
@@ -182,15 +201,8 @@ class Store:
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
         """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.root / "auth.lock", "a") as f:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if fcntl:
-                    fcntl.flock(f, fcntl.LOCK_UN)
+        with file_lock(self.root / "auth.lock"):
+            yield
 
     def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""

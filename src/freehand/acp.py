@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from freehand import __version__, acp_mcp, control, mcp, session
 from freehand.runtime.agent import image_part
@@ -382,7 +382,11 @@ class Stdio:
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        os.set_blocking(fd, False)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.setmode(fd, os.O_BINARY)
+        else:
+            os.set_blocking(fd, False)
         try:
             while not self.stopped.is_set():
                 try:
@@ -396,13 +400,54 @@ class Stdio:
                     if time.monotonic() > deadline:
                         self.stopped.set()
                         break
-                    if select.select([], [fd], [], .1)[1]:
+                    if os.name == "nt" or select.select([], [fd], [], .1)[1]:
                         try:
                             data = data[os.write(fd, data):]
                         except BlockingIOError:
                             continue
         except OSError:
             self.stopped.set()
+
+
+def read_chunks(fd: int, stopped: threading.Event) -> Iterator[bytes]:
+    if os.name != "nt":
+        while not stopped.is_set():
+            if select.select([fd], [], [], .1)[0]:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    return
+                yield chunk
+        return
+
+    # WinSock select cannot poll stdin. A bounded reader keeps the protocol loop interruptible.
+    import msvcrt
+    msvcrt.setmode(fd, os.O_BINARY)
+    chunks: queue.Queue[bytes] = queue.Queue(maxsize=8)
+
+    def read() -> None:
+        while not stopped.is_set():
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            while not stopped.is_set():
+                try:
+                    chunks.put(chunk, timeout=.1)
+                    break
+                except queue.Full:
+                    continue
+            if not chunk:
+                return
+
+    threading.Thread(target=read, name="freehand-acp-stdin", daemon=True).start()
+    while not stopped.is_set():
+        try:
+            chunk = chunks.get(timeout=.1)
+        except queue.Empty:
+            continue
+        if not chunk:
+            return
+        yield chunk
 
 
 def run(overrides: dict[str, Any] | None = None) -> int:
@@ -416,13 +461,7 @@ def run(overrides: dict[str, Any] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     try:
-        fd = sys.stdin.fileno()
-        while not wire.stopped.is_set():
-            if not select.select([fd], [], [], .1)[0]:
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
+        for chunk in read_chunks(sys.stdin.fileno(), wire.stopped):
             buffer += chunk
             while b"\n" in buffer:
                 raw, buffer = buffer.split(b"\n", 1)

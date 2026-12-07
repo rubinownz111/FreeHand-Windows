@@ -66,6 +66,19 @@ def send_sse(handler, events, content_type="text/event-stream"):
     handler.wfile.flush()
 
 
+def assert_private_file(path):
+    if os.name == "nt":
+        import subprocess
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                 "(Get-Acl -LiteralPath $env:FREEHAND_TEST_FILE).Access.Count"],
+                                env={**os.environ, "FREEHAND_TEST_FILE": str(path)},
+                                capture_output=True, text=True, timeout=10, check=True)
+        assert result.stdout.strip() == "1"
+    else:
+        import stat
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 class FakeResponses:
     """Scripted Responses API: each entry is a list of output items (or a callable returning one) for one request.
     Streams server-sent events when the request asks for it, otherwise returns one JSON response."""

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -167,13 +168,15 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  for c in m.get("params", {}).get("update", {}).get("content", [])
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
-        os.kill(pid, 0)
+        if os.name != "nt":
+            os.kill(pid, 0)
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        if os.name != "nt":
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
@@ -331,7 +334,8 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
 def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path):
     from test_acp_mcp import http_server
     barrier = threading.Barrier(2)
-    command = session.own_command() + ' mcp call host echo "{}"; pwd > cwd.txt'
+    pwd = "pwd -W" if os.name == "nt" else "pwd"
+    command = session.own_command() + ' mcp call host echo "{}"; ' + pwd + " > cwd.txt"
 
     def first(_):
         barrier.wait(4)
@@ -359,7 +363,7 @@ def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path
                 output = next(i["output"] for i in provider.requests[1]["input"]
                               if i.get("type") == "function_call_output")
                 assert word in output
-                assert (folder / "cwd.txt").read_text().strip() == str(folder)
+                assert Path((folder / "cwd.txt").read_text().strip()) == folder
             assert {m["params"]["sessionId"] for m in peer.seen if m.get("method") == "session/update"} == {sid1, sid2}
     finally:
         left.close()

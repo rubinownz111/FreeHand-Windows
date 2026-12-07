@@ -16,12 +16,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 from freehand import modelmetadata
+from freehand.runtime.filelock import file_lock, session_lock_path
+from freehand.runtime.procutil import git_executable
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
@@ -217,16 +214,8 @@ def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
 @contextlib.contextmanager
 def _settings_lock() -> Iterator[None]:
     """Serialize config.json / models.json read-modify-write across concurrent CLI and Web processes."""
-    home = auth.home()
-    home.mkdir(parents=True, exist_ok=True)
-    with open(home / "config.lock", "a+") as f:
-        if fcntl:
-            fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_UN)
+    with file_lock(auth.home() / "config.lock"):
+        yield
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -745,13 +734,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    import fcntl
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
-    (d / ".state").mkdir(exist_ok=True)
-    with open(d / ".state" / "session.lock", "a+") as f:
+    # Keep the lock while moving the folder so no turn can start in it during the move.
+    with contextlib.ExitStack() as cleanup:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            cleanup.enter_context(file_lock(session_lock_path(d), blocking=False))
         except BlockingIOError:
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
@@ -929,13 +915,13 @@ def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
 # ---- context for the first message ------------------------------------------------------------------------------- #
 # Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a command
 # (core.fsmonitor) that `git ls-files` or `git status` would run, so opening a folder would run code from it.
-GIT = ("git", "-c", "core.fsmonitor=false")
+GIT = (git_executable(), "-c", "core.fsmonitor=false")
 
 
 def git_root(cwd: Path) -> Path | None:
     try:
-        out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
-                             timeout=5)
+        out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, stdin=subprocess.DEVNULL,
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
     return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None

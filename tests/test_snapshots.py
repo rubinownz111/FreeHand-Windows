@@ -258,7 +258,7 @@ def test_sessions_in_one_folder_share_one_store_and_a_repository_lends_its_objec
     a, b = Snapshots(one, work), Snapshots(two, work)
     assert a.git_dir == b.git_dir and not (one / "snapshots.git").exists()
     assert a.checkpoint("first")
-    assert (a.git_dir / "objects" / "info" / "alternates").read_text().strip() == str((work / ".git" / "objects").resolve())
+    assert (a.git_dir / "objects" / "info" / "alternates").read_text().strip() == (work / ".git" / "objects").resolve().as_posix()
     stored = objects_in(a.git_dir)
     assert stored <= 4                                                  # the changed file, a tree, a commit: no copies
     assert b.checkpoint("second session")

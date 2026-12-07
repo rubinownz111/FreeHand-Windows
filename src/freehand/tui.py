@@ -10,6 +10,7 @@ moves back.
 from __future__ import annotations
 
 import os
+import sys
 import re
 import textwrap
 import threading
@@ -524,6 +525,12 @@ def copy_to_clipboard(text: str, output: Any) -> None:
     import base64
     import shutil
     import subprocess
+    if sys.platform == "win32" and not os.environ.get("SSH_CONNECTION"):
+        try:
+            subprocess.run(["clip.exe"], input=text.encode("utf-16"), timeout=2, check=True)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
     for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
             try:

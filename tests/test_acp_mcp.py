@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -90,7 +91,7 @@ def test_two_sessions_same_name_http_auth_and_session_ids_are_isolated(tmp_path,
                 assert seen[-1][1]["Mcp-Session-Id"] == label
                 assert seen[-1][1]["Mcp-Protocol-Version"] == "2025-03-26"
                 for path in directory.rglob("*"):
-                    if path.is_file():
+                    if path.is_file() and path.suffix != ".lock":
                         text = path.read_text()
                         assert secret1 not in text and secret2 not in text
             assert not session.settings_path().exists()
@@ -178,7 +179,12 @@ for line in sys.stdin:
     assert proc.poll() is not None
     for _ in range(50):
         try:
-            os.kill(child, 0)
+            if os.name == "nt":
+                listing = subprocess.check_output(["tasklist", "/FI", f"PID eq {child}", "/FO", "CSV", "/NH"])
+                if f'"{child}"'.encode() not in listing:
+                    break
+            else:
+                os.kill(child, 0)
         except ProcessLookupError:
             break
         time.sleep(.02)
@@ -240,7 +246,8 @@ def test_multiline_env_is_literal_but_header_injection_is_rejected(tmp_path):
 def test_failed_broker_setup_releases_lease_and_private_socket(tmp_path, monkeypatch):
     roots = []
     original_mkdtemp = acp_mcp.tempfile.mkdtemp
-    original_write = session._atomic_write_json
+    owner, name = (acp_mcp.auth, "write_private") if os.name == "nt" else (session, "_atomic_write_json")
+    original_write = getattr(owner, name)
 
     def record(*args, **kwargs):
         root = original_mkdtemp(*args, **kwargs)
@@ -248,15 +255,15 @@ def test_failed_broker_setup_releases_lease_and_private_socket(tmp_path, monkeyp
         return root
 
     def fail_marker(path, data):
-        if str(path).endswith(acp_mcp.MARKER):
+        if path.as_posix().endswith(acp_mcp.MARKER):
             raise OSError("disk write failed")
         original_write(path, data)
 
     monkeypatch.setattr(acp_mcp.tempfile, "mkdtemp", record)
-    monkeypatch.setattr(session, "_atomic_write_json", fail_marker)
+    monkeypatch.setattr(owner, name, fail_marker)
     with pytest.raises(OSError):
         acp_mcp.Broker(tmp_path, {})
     assert roots and all(not root.exists() for root in roots)
-    monkeypatch.setattr(session, "_atomic_write_json", original_write)
+    monkeypatch.setattr(owner, name, original_write)
     b = acp_mcp.Broker(tmp_path, {})
     b.close()
